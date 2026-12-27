@@ -95,18 +95,83 @@ async function preprocessImage(input: Buffer): Promise<Buffer> {
   const image = sharp(input, { failOn: 'none' }).rotate()
   const meta = await image.metadata()
   const width = meta.width ?? 0
-  let pipeline = image
-    .grayscale()
-    .normalize()
-    .linear(1.12, -8)
-    .median(3)
-    .sharpen({ sigma: 1.2 })
+  let pipeline = image.flatten({ background: '#ffffff' }).grayscale().normalize()
   if (width > 0 && width < 1600) {
     pipeline = pipeline.resize({ width: 1600 })
   } else if (width > 3200) {
     pipeline = pipeline.resize({ width: 2600 })
   }
-  return pipeline.png().toBuffer()
+  const { data, info } = await pipeline.toColourspace('b-w').raw().toBuffer({ resolveWithObject: true })
+
+  // Lines are removed before sharpening, which would leave halos behind them.
+  return sharp(removeRuledLines(data, info.width, info.height), {
+    raw: { width: info.width, height: info.height, channels: 1 },
+  })
+    .linear(1.12, -8)
+    .median(3)
+    .sharpen({ sigma: 1.2 })
+    .png()
+    .toBuffer()
+}
+
+/**
+ * Whitens long, thin horizontal and vertical strokes (table borders and the
+ * boxes around VAT/PAN digits), which otherwise make Tesseract drop table rows
+ * or read box edges as characters. Thick letterhead strokes are kept.
+ */
+function removeRuledLines(pixels: Buffer, width: number, height: number): Buffer {
+  const out = Buffer.from(pixels)
+  const minLength = Math.round(width / 40)
+  const size = Math.round(width / 320) + 1
+  const dark = (index: number) => pixels[index] < 200
+
+  // Marks every dark square of `size` pixels: only thick strokes contain one.
+  const thick = new Uint8Array(pixels.length)
+  const run = new Uint16Array(width)
+  for (let y = 0; y < height; y += 1) {
+    let columns = 0
+    for (let x = 0; x < width; x += 1) {
+      run[x] = dark(y * width + x) ? run[x] + 1 : 0
+      columns = run[x] >= size ? columns + 1 : 0
+      if (columns < size) continue
+      for (let dy = 0; dy < size; dy += 1) {
+        const row = (y - dy) * width
+        thick.fill(1, row + x - size + 1, row + x + 1)
+      }
+    }
+  }
+
+  // Also clears one pixel around the stroke to remove its soft edges.
+  const erase = (x: number, y: number) => {
+    for (let ny = Math.max(0, y - 1); ny <= Math.min(height - 1, y + 1); ny += 1) {
+      for (let nx = Math.max(0, x - 1); nx <= Math.min(width - 1, x + 1); nx += 1) {
+        if (!thick[ny * width + nx]) out[ny * width + nx] = 255
+      }
+    }
+  }
+
+  const scan = (lanes: number, length: number, toXY: (lane: number, i: number) => [number, number]) => {
+    for (let lane = 0; lane < lanes; lane += 1) {
+      let start = 0
+      for (let i = 0; i <= length; i += 1) {
+        if (i < length) {
+          const [x, y] = toXY(lane, i)
+          if (dark(y * width + x)) continue
+        }
+        if (i - start >= minLength) {
+          for (let k = start; k < i; k += 1) {
+            const [x, y] = toXY(lane, k)
+            if (!thick[y * width + x]) erase(x, y)
+          }
+        }
+        start = i + 1
+      }
+    }
+  }
+
+  scan(height, width, (y, x) => [x, y]) // horizontal lines
+  scan(width, height, (x, y) => [x, y]) // vertical lines
+  return out
 }
 
 /* ------------------------------------------------------------------ */

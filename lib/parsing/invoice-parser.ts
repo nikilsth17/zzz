@@ -161,6 +161,8 @@ function scoreSupplierCandidate(line: string): number {
   const letters = line.replace(/[^A-Za-z]/g, '').length
   if (letters < 3) return -1
   if (SUPPLIER_EXCLUDE.test(line)) return -1
+  // "Label: value" lines and the buyer's line are never the letterhead.
+  if (/^[A-Za-z][A-Za-z /.]{1,30}:|^(?:sold\s*to|m\/s|buyer|customer)\b/i.test(line)) return -1
   if (/^\s*[\d\s.,:/-]+$/.test(line)) return -1
   if (/@|https?:\/\/|www\./i.test(line)) return -1
   if (extractDates(line, 'DMY').length > 0) return -1
@@ -190,8 +192,6 @@ function findSupplier(lines: string[]): string | null {
   const explicitPatterns = [
     /\b(?:supplier|seller|vendor)\s*(?:name)?\s*[:\-]\s*(.{2,80})$/i,
     /\b(?:billed?\s+from|from)\s*[:\-]\s*(.{2,80})$/i,
-    /\b(?:sold\s+to|customer)\s*[:\-]?\s*(.{2,80})$/i,
-    /\bm\/s\.?\s+(.{2,80})$/i,
   ]
   for (const pattern of explicitPatterns) {
     for (const line of lines.slice(0, 25)) {
@@ -220,13 +220,24 @@ function findSupplier(lines: string[]): string | null {
   return best ? cleanValue(best.line) : null
 }
 
+/** Lines above the buyer block, so buyer details are not saved as the supplier's. */
+function sellerLines(lines: string[]): string[] {
+  const buyer = lines.findIndex((line) => /^(?:buyer|bill(?:ed)?\s*to|customer)\b/i.test(line))
+  return buyer > 0 ? lines.slice(0, buyer) : lines
+}
+
 function findSupplierTax(lines: string[]): string | null {
+  // Digits printed in separate boxes come through as "5 4 4 5 4 5 4 6 6".
+  for (const line of sellerLines(lines).slice(0, 25)) {
+    const boxed = line.match(/\b(?:vat|pan)\s*no\.?\s*[:\-]?[\s[(]*((?:\d[\s\][()]*){9})/i)
+    if (boxed) return boxed[1].replace(/\D/g, '')
+  }
   const patterns = [
     /\b(?:tax|vat|pan|gst|tin|abn)\s*(?:registration\s*)?(?:no\.?|number|num\.?|id|reg(?:istration)?\.?|#)?\s*[:\-]?\s*([A-Z0-9][A-Z0-9\-]{4,})/i,
     /\bPAN\b\s*[:\-]?\s*([A-Z0-9]{5,})/,
   ]
   for (const pattern of patterns) {
-    for (const line of lines.slice(0, 25)) {
+    for (const line of sellerLines(lines).slice(0, 25)) {
       const match = line.match(pattern)
       if (match) {
         const value = cleanValue(match[1])
@@ -240,7 +251,7 @@ function findSupplierTax(lines: string[]): string | null {
 }
 
 function findSupplierAddress(lines: string[]): string | null {
-  for (const line of lines.slice(0, 20)) {
+  for (const line of sellerLines(lines).slice(0, 20)) {
     const match = line.match(/\baddress\s*[:\-]\s*(.{4,120})$/i)
     if (match) return cleanValue(match[1])
   }
@@ -330,7 +341,7 @@ function findTotals(lines: string[]) {
 
   const taxLines = lines.filter((line) => {
     if (!/\b(vat|tax|gst)\b/i.test(line)) return false
-    if (/tax\s*(?:invoice|no\.?|number|id|reg|pan|inclusive|exclusive|able)|withholding|\btds\b|vat\s*(?:no\.?|number|reg|id)|gst\s*(?:no\.?|number|reg|id)/i.test(line)) {
+    if (/tax\s*(?:invoice|no\.?|number|id|reg|pan|inclusive|exclusive|able)|withholding|\btds\b|vat[\s\/|il!1]*pan|pan[\s\/|il!1]*vat|vat\s*(?:no\.?|number|reg|id)|gst\s*(?:no\.?|number|reg|id)/i.test(line)) {
       return false
     }
     return lastMoney(line) !== null
@@ -434,7 +445,12 @@ function interpretNumbers(numbers: number[], defaultRate: number | null): RowCan
   return candidates[0]
 }
 
-function parseItemRow(rawLine: string, defaultRate: number | null): ParsedItemDraft | null {
+function parseItemRow(
+  rawLine: string,
+  defaultRate: number | null,
+  numbered = false,
+  hasFreeColumn = false,
+): ParsedItemDraft | null {
   const line = rawLine.replace(/^[|•*\-–—\s]+/, '').replace(/[|•*]+$/, '').trim()
   if (!line) return null
   // OCR sometimes glues a narrow column to its neighbour ("0.0028,800.00" or
@@ -495,15 +511,24 @@ function parseItemRow(rawLine: string, defaultRate: number | null): ParsedItemDr
   if (nameTokens.length === 0) return null
   let name = nameTokens.join(' ').trim()
   name = name.replace(/^(?:#?\d{1,3}[.)\-:]\s*)/, '').replace(/^[-–—:]\s*/, '').trim()
+  // Under an "S.N." header the leading figure is the serial number.
+  if (numbered) name = name.replace(/^\d{1,3}\s+(?=[A-Za-z])/, '')
   if (name.length < 2 || !/[A-Za-z]/.test(name)) return null
   if (HEADER_PATTERNS.description.test(name) && HEADER_PATTERNS.qty.test(name)) return null
   if (/\b(?:invoice|date|bill\s*to|phone|mobile|email|website|pan\s*no|vat\s*no|tax\s*no|supplier\s*name)\b/i.test(name) && numbers.length < 3) {
     return null
   }
 
-  const candidate = interpretNumbers(numbers, defaultRate)
+  // "Qty Free Rate Disc Amount": the free quantity is not billed.
+  if (hasFreeColumn && numbers.length >= 5) numbers.splice(-4, 1)
+
+  // A printed zero quantity with a zero amount is kept as printed.
+  const zeroRow = numbers.length === 3 && numbers[0] === 0 && numbers[2] === 0
+  const candidate = zeroRow
+    ? { quantity: 0, unitPrice: numbers[1], discount: 0, taxRate }
+    : interpretNumbers(numbers, defaultRate)
   if (!candidate) return null
-  if (candidate.quantity <= 0 || candidate.unitPrice < 0) return null
+  if ((!zeroRow && candidate.quantity <= 0) || candidate.unitPrice < 0) return null
 
   const net = Math.max(0, candidate.quantity * candidate.unitPrice - candidate.discount)
   return {
@@ -527,11 +552,12 @@ function extractItems(
 
   if (headerIndex >= 0) {
     let lastItem: ParsedItemDraft | null = null
+    const numbered = /^s\.?\s*n\b|^s[.\/]?no\b|^sr\b|^#/i.test(lines[headerIndex])
     for (let i = headerIndex + 1; i < lines.length; i += 1) {
       const line = lines[i]
       if (isTotalsLine(line)) break
       if (isTableHeader(line) || /^page\s+\d+/i.test(line) || /continued/i.test(line)) continue
-      const parsed = parseItemRow(line, detectedRate)
+      const parsed = parseItemRow(line, detectedRate, numbered, /\bfree\b/i.test(lines[headerIndex]))
       if (parsed) {
         if (
           lastItem &&
@@ -584,6 +610,18 @@ export function parseInvoiceText(rawText: string, options: ParseOptions = {}): P
 
   const totals = findTotals(lines)
   const items = extractItems(lines, totals.detectedRate, notes)
+
+  // Bills often print the VAT amount without the rate; recognise Nepal's 13%.
+  const taxable = (totals.subtotal ?? 0) - (totals.discount ?? 0)
+  if (
+    totals.detectedRate === null &&
+    totals.taxTotal &&
+    taxable > 0 &&
+    Math.abs(taxable * 0.13 - totals.taxTotal) <= 1
+  ) {
+    totals.detectedRate = 13
+    for (const item of items) item.tax_rate = 13
+  }
 
   const draft: ParsedInvoiceDraft = {
     invoice_number: findInvoiceNumber(lines),

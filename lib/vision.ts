@@ -7,23 +7,40 @@ import { z } from 'zod'
 
 const sourceSchema = z.enum(['VISION', 'OCR', 'CALCULATED'])
 
+/** Models often return a bare value or omit confidence; one such field must not reject the whole bill. */
+function fieldSchema<T extends z.ZodType>(value: T, clean: (raw: unknown) => unknown) {
+  return z.preprocess(
+    (raw) => {
+      const field = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : { value: raw }
+      return { ...field, value: clean(field.value) }
+    },
+    z.object({
+      value,
+      confidence: z.number().min(0).max(1).catch(0.5),
+      source: sourceSchema.catch('VISION'),
+    }),
+  )
+}
+
+const latinDigits = (text: string) => text.replace(/[०-९]/g, (d) => String(d.charCodeAt(0) - 0x0966))
+
 function textFieldSchema() {
-  return z.object({
-    value: z.string().nullable(),
-    confidence: z.number().min(0).max(1),
-    source: sourceSchema,
-  })
+  return fieldSchema(z.string().nullable(), (raw) =>
+    raw === undefined || raw === null || raw === '' ? null : String(raw),
+  )
 }
 
+/** Accepts handwritten forms such as "600/-", "Rs. 1,530" or Nepali digits. */
 function numberFieldSchema() {
-  return z.object({
-    value: z.number().nullable(),
-    confidence: z.number().min(0).max(1),
-    source: sourceSchema,
+  return fieldSchema(z.number().nullable(), (raw) => {
+    if (typeof raw === 'number') return raw
+    if (typeof raw !== 'string') return null
+    const match = latinDigits(raw).replace(/,/g, '').match(/\d+(?:\.\d+)?/)
+    return match ? Number(match[0]) : null
   })
 }
 
-const extractionSchema = z.object({
+export const extractionSchema = z.object({
   documentType: z.enum(['PRINTED', 'HANDWRITTEN', 'MIXED', 'DIGITAL_PDF', 'SCANNED_PDF', 'UNKNOWN']),
   supplier: z.object({
     name: textFieldSchema().nullable().optional(),

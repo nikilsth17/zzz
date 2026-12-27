@@ -5,6 +5,7 @@ import { classifyDocument, extractWithGemini, type GeminiExtraction } from '../v
 import { minorOrNull, toMinor } from '../money'
 import { parseInvoiceText } from '../parsing/invoice-parser'
 import { isDraftComplete, reconcileDrafts } from '../parsing/reconcile'
+import { fieldValue, reconcileVisionDraft } from '../parsing/vision-draft'
 import { statusFromIssues, validateInvoice } from '../validation'
 import { computeItem, computeTotals } from '../money'
 import {
@@ -100,7 +101,18 @@ export async function runInvoiceProcessing(invoiceId: string): Promise<void> {
       draft = reconcileVisionDraft(draft, visionResult.data)
       visionConflicts = findVisionConflicts(ocrDraft, visionResult.data)
     } else {
-      draft.notes.push(`Gemini unavailable: ${visionResult.error.message}`)
+      draft.notes.unshift(`Gemini unavailable: ${visionResult.error.message}`)
+      // Low-confidence OCR of handwriting yields invented figures; leave them blank instead.
+      if (invoice.file_mime !== 'application/pdf' && (extraction.confidence ?? 0) < 50) {
+        draft = {
+          ...draft,
+          items: [],
+          subtotal_minor: null,
+          discount_total_minor: null,
+          tax_total_minor: null,
+          grand_total_minor: null,
+        }
+      }
     }
   }
 
@@ -220,66 +232,6 @@ export async function runInvoiceProcessing(invoiceId: string): Promise<void> {
           : null,
     },
   })
-}
-
-function fieldValue(field: unknown): unknown {
-  if (!field || typeof field !== 'object') return null
-  const value = (field as { value?: unknown }).value
-  return value ?? null
-}
-
-function reconcileVisionDraft(draft: ParsedInvoiceDraft, vision: GeminiExtraction): ParsedInvoiceDraft {
-  const name = fieldValue(vision.supplier.name) as string | null
-  const pan = fieldValue(vision.supplier.panNumber) as string | null
-  const address = fieldValue(vision.supplier.address) as string | null
-  const invoiceNumber = fieldValue(vision.invoice.invoiceNumber) as string | null
-  const invoiceDate = fieldValue(vision.invoice.date) as string | null
-  const currency = fieldValue(vision.currency) as string | null
-
-  const numberValue = (field: unknown): number | null => {
-    const value = fieldValue(field)
-    return typeof value === 'number' ? value : null
-  }
-
-  const visionItems = vision.items.map((item) => {
-    const quantity = numberValue(item.quantity)
-    const unitPrice = numberValue(item.unitPrice)
-    const discount = numberValue(item.discount)
-    const taxRate = numberValue(item.taxRate)
-    if (quantity === null || unitPrice === null) return null
-    const unitPriceMinor = toMinor(unitPrice)
-    const discountMinor = toMinor(discount)
-    return {
-      product_name: (fieldValue(item.description) as string | null) ?? 'Uncertain item description',
-      quantity,
-      unit: (fieldValue(item.unit) as string | null) ?? null,
-      unit_price_minor: unitPriceMinor,
-      discount_minor: discountMinor,
-      tax_rate: taxRate ?? 0,
-      net_minor: Math.max(0, quantity * unitPriceMinor - discountMinor),
-    }
-  }).filter((item): item is NonNullable<typeof item> => item !== null)
-
-  const notes = [...draft.notes]
-  if (vision.warnings.length > 0) notes.push(...vision.warnings)
-  if (visionItems.length > 0) notes.push('Line items were extracted or reconciled with Gemini Vision.')
-
-  return {
-    ...draft,
-    invoice_number: invoiceNumber ?? draft.invoice_number,
-    invoice_date: invoiceDate ?? draft.invoice_date,
-    supplier_name: name ?? draft.supplier_name,
-    supplier_tax_number: pan ?? draft.supplier_tax_number,
-    supplier_address: address ?? draft.supplier_address,
-    currency: currency ?? draft.currency,
-    subtotal_minor: minorOrNull(numberValue(vision.totals.subtotal)),
-    discount_total_minor: minorOrNull(numberValue(vision.totals.discountTotal)),
-    tax_total_minor: minorOrNull(numberValue(vision.totals.vatAmount)),
-    grand_total_minor: minorOrNull(numberValue(vision.totals.grandTotal)),
-    detected_tax_rate: null,
-    items: visionItems.length > 0 ? visionItems : draft.items,
-    notes,
-  }
 }
 
 function findVisionConflicts(draft: ParsedInvoiceDraft, vision: GeminiExtraction): Array<{ field: string; vision: unknown; ocr: unknown }> {

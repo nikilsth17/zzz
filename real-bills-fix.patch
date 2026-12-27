@@ -1,0 +1,597 @@
+diff --git a/.env.example b/.env.example
+new file mode 100644
+index 0000000..c6ab4a3
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,2 @@
++GEMINI_API_KEY=
++GEMINI_MODEL=gemini-2.5-flash
+diff --git a/.gitignore b/.gitignore
+index af199b2..6f781fd 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -18,6 +18,7 @@ yarn-error.log*
+ 
+ # env files
+ .env*
++!.env.example
+ 
+ # vercel
+ .vercel
+diff --git a/lib/ocr.ts b/lib/ocr.ts
+index d7b308c..964c51d 100644
+--- a/lib/ocr.ts
++++ b/lib/ocr.ts
+@@ -95,18 +95,83 @@ async function preprocessImage(input: Buffer): Promise<Buffer> {
+   const image = sharp(input, { failOn: 'none' }).rotate()
+   const meta = await image.metadata()
+   const width = meta.width ?? 0
+-  let pipeline = image
+-    .grayscale()
+-    .normalize()
+-    .linear(1.12, -8)
+-    .median(3)
+-    .sharpen({ sigma: 1.2 })
++  let pipeline = image.flatten({ background: '#ffffff' }).grayscale().normalize()
+   if (width > 0 && width < 1600) {
+     pipeline = pipeline.resize({ width: 1600 })
+   } else if (width > 3200) {
+     pipeline = pipeline.resize({ width: 2600 })
+   }
+-  return pipeline.png().toBuffer()
++  const { data, info } = await pipeline.toColourspace('b-w').raw().toBuffer({ resolveWithObject: true })
++
++  // Lines are removed before sharpening, which would leave halos behind them.
++  return sharp(removeRuledLines(data, info.width, info.height), {
++    raw: { width: info.width, height: info.height, channels: 1 },
++  })
++    .linear(1.12, -8)
++    .median(3)
++    .sharpen({ sigma: 1.2 })
++    .png()
++    .toBuffer()
++}
++
++/**
++ * Whitens long, thin horizontal and vertical strokes (table borders and the
++ * boxes around VAT/PAN digits), which otherwise make Tesseract drop table rows
++ * or read box edges as characters. Thick letterhead strokes are kept.
++ */
++function removeRuledLines(pixels: Buffer, width: number, height: number): Buffer {
++  const out = Buffer.from(pixels)
++  const minLength = Math.round(width / 40)
++  const size = Math.round(width / 320) + 1
++  const dark = (index: number) => pixels[index] < 200
++
++  // Marks every dark square of `size` pixels: only thick strokes contain one.
++  const thick = new Uint8Array(pixels.length)
++  const run = new Uint16Array(width)
++  for (let y = 0; y < height; y += 1) {
++    let columns = 0
++    for (let x = 0; x < width; x += 1) {
++      run[x] = dark(y * width + x) ? run[x] + 1 : 0
++      columns = run[x] >= size ? columns + 1 : 0
++      if (columns < size) continue
++      for (let dy = 0; dy < size; dy += 1) {
++        const row = (y - dy) * width
++        thick.fill(1, row + x - size + 1, row + x + 1)
++      }
++    }
++  }
++
++  // Also clears one pixel around the stroke to remove its soft edges.
++  const erase = (x: number, y: number) => {
++    for (let ny = Math.max(0, y - 1); ny <= Math.min(height - 1, y + 1); ny += 1) {
++      for (let nx = Math.max(0, x - 1); nx <= Math.min(width - 1, x + 1); nx += 1) {
++        if (!thick[ny * width + nx]) out[ny * width + nx] = 255
++      }
++    }
++  }
++
++  const scan = (lanes: number, length: number, toXY: (lane: number, i: number) => [number, number]) => {
++    for (let lane = 0; lane < lanes; lane += 1) {
++      let start = 0
++      for (let i = 0; i <= length; i += 1) {
++        if (i < length) {
++          const [x, y] = toXY(lane, i)
++          if (dark(y * width + x)) continue
++        }
++        if (i - start >= minLength) {
++          for (let k = start; k < i; k += 1) {
++            const [x, y] = toXY(lane, k)
++            if (!thick[y * width + x]) erase(x, y)
++          }
++        }
++        start = i + 1
++      }
++    }
++  }
++
++  scan(height, width, (y, x) => [x, y]) // horizontal lines
++  scan(width, height, (x, y) => [x, y]) // vertical lines
++  return out
+ }
+ 
+ /* ------------------------------------------------------------------ */
+diff --git a/lib/parsing/invoice-parser.ts b/lib/parsing/invoice-parser.ts
+index d446dba..96ff302 100644
+--- a/lib/parsing/invoice-parser.ts
++++ b/lib/parsing/invoice-parser.ts
+@@ -161,6 +161,8 @@ function scoreSupplierCandidate(line: string): number {
+   const letters = line.replace(/[^A-Za-z]/g, '').length
+   if (letters < 3) return -1
+   if (SUPPLIER_EXCLUDE.test(line)) return -1
++  // "Label: value" lines and the buyer's line are never the letterhead.
++  if (/^[A-Za-z][A-Za-z /.]{1,30}:|^(?:sold\s*to|m\/s|buyer|customer)\b/i.test(line)) return -1
+   if (/^\s*[\d\s.,:/-]+$/.test(line)) return -1
+   if (/@|https?:\/\/|www\./i.test(line)) return -1
+   if (extractDates(line, 'DMY').length > 0) return -1
+@@ -190,8 +192,6 @@ function findSupplier(lines: string[]): string | null {
+   const explicitPatterns = [
+     /\b(?:supplier|seller|vendor)\s*(?:name)?\s*[:\-]\s*(.{2,80})$/i,
+     /\b(?:billed?\s+from|from)\s*[:\-]\s*(.{2,80})$/i,
+-    /\b(?:sold\s+to|customer)\s*[:\-]?\s*(.{2,80})$/i,
+-    /\bm\/s\.?\s+(.{2,80})$/i,
+   ]
+   for (const pattern of explicitPatterns) {
+     for (const line of lines.slice(0, 25)) {
+@@ -220,13 +220,24 @@ function findSupplier(lines: string[]): string | null {
+   return best ? cleanValue(best.line) : null
+ }
+ 
++/** Lines above the buyer block, so buyer details are not saved as the supplier's. */
++function sellerLines(lines: string[]): string[] {
++  const buyer = lines.findIndex((line) => /^(?:buyer|bill(?:ed)?\s*to|customer)\b/i.test(line))
++  return buyer > 0 ? lines.slice(0, buyer) : lines
++}
++
+ function findSupplierTax(lines: string[]): string | null {
++  // Digits printed in separate boxes come through as "5 4 4 5 4 5 4 6 6".
++  for (const line of sellerLines(lines).slice(0, 25)) {
++    const boxed = line.match(/\b(?:vat|pan)\s*no\.?\s*[:\-]?[\s[(]*((?:\d[\s\][()]*){9})/i)
++    if (boxed) return boxed[1].replace(/\D/g, '')
++  }
+   const patterns = [
+     /\b(?:tax|vat|pan|gst|tin|abn)\s*(?:registration\s*)?(?:no\.?|number|num\.?|id|reg(?:istration)?\.?|#)?\s*[:\-]?\s*([A-Z0-9][A-Z0-9\-]{4,})/i,
+     /\bPAN\b\s*[:\-]?\s*([A-Z0-9]{5,})/,
+   ]
+   for (const pattern of patterns) {
+-    for (const line of lines.slice(0, 25)) {
++    for (const line of sellerLines(lines).slice(0, 25)) {
+       const match = line.match(pattern)
+       if (match) {
+         const value = cleanValue(match[1])
+@@ -240,7 +251,7 @@ function findSupplierTax(lines: string[]): string | null {
+ }
+ 
+ function findSupplierAddress(lines: string[]): string | null {
+-  for (const line of lines.slice(0, 20)) {
++  for (const line of sellerLines(lines).slice(0, 20)) {
+     const match = line.match(/\baddress\s*[:\-]\s*(.{4,120})$/i)
+     if (match) return cleanValue(match[1])
+   }
+@@ -330,7 +341,7 @@ function findTotals(lines: string[]) {
+ 
+   const taxLines = lines.filter((line) => {
+     if (!/\b(vat|tax|gst)\b/i.test(line)) return false
+-    if (/tax\s*(?:invoice|no\.?|number|id|reg|pan|inclusive|exclusive|able)|withholding|\btds\b|vat\s*(?:no\.?|number|reg|id)|gst\s*(?:no\.?|number|reg|id)/i.test(line)) {
++    if (/tax\s*(?:invoice|no\.?|number|id|reg|pan|inclusive|exclusive|able)|withholding|\btds\b|vat[\s\/|il!1]*pan|pan[\s\/|il!1]*vat|vat\s*(?:no\.?|number|reg|id)|gst\s*(?:no\.?|number|reg|id)/i.test(line)) {
+       return false
+     }
+     return lastMoney(line) !== null
+@@ -434,7 +445,12 @@ function interpretNumbers(numbers: number[], defaultRate: number | null): RowCan
+   return candidates[0]
+ }
+ 
+-function parseItemRow(rawLine: string, defaultRate: number | null): ParsedItemDraft | null {
++function parseItemRow(
++  rawLine: string,
++  defaultRate: number | null,
++  numbered = false,
++  hasFreeColumn = false,
++): ParsedItemDraft | null {
+   const line = rawLine.replace(/^[|•*\-–—\s]+/, '').replace(/[|•*]+$/, '').trim()
+   if (!line) return null
+   // OCR sometimes glues a narrow column to its neighbour ("0.0028,800.00" or
+@@ -495,15 +511,24 @@ function parseItemRow(rawLine: string, defaultRate: number | null): ParsedItemDr
+   if (nameTokens.length === 0) return null
+   let name = nameTokens.join(' ').trim()
+   name = name.replace(/^(?:#?\d{1,3}[.)\-:]\s*)/, '').replace(/^[-–—:]\s*/, '').trim()
++  // Under an "S.N." header the leading figure is the serial number.
++  if (numbered) name = name.replace(/^\d{1,3}\s+(?=[A-Za-z])/, '')
+   if (name.length < 2 || !/[A-Za-z]/.test(name)) return null
+   if (HEADER_PATTERNS.description.test(name) && HEADER_PATTERNS.qty.test(name)) return null
+   if (/\b(?:invoice|date|bill\s*to|phone|mobile|email|website|pan\s*no|vat\s*no|tax\s*no|supplier\s*name)\b/i.test(name) && numbers.length < 3) {
+     return null
+   }
+ 
+-  const candidate = interpretNumbers(numbers, defaultRate)
++  // "Qty Free Rate Disc Amount": the free quantity is not billed.
++  if (hasFreeColumn && numbers.length >= 5) numbers.splice(-4, 1)
++
++  // A printed zero quantity with a zero amount is kept as printed.
++  const zeroRow = numbers.length === 3 && numbers[0] === 0 && numbers[2] === 0
++  const candidate = zeroRow
++    ? { quantity: 0, unitPrice: numbers[1], discount: 0, taxRate }
++    : interpretNumbers(numbers, defaultRate)
+   if (!candidate) return null
+-  if (candidate.quantity <= 0 || candidate.unitPrice < 0) return null
++  if ((!zeroRow && candidate.quantity <= 0) || candidate.unitPrice < 0) return null
+ 
+   const net = Math.max(0, candidate.quantity * candidate.unitPrice - candidate.discount)
+   return {
+@@ -527,11 +552,12 @@ function extractItems(
+ 
+   if (headerIndex >= 0) {
+     let lastItem: ParsedItemDraft | null = null
++    const numbered = /^s\.?\s*n\b|^s[.\/]?no\b|^sr\b|^#/i.test(lines[headerIndex])
+     for (let i = headerIndex + 1; i < lines.length; i += 1) {
+       const line = lines[i]
+       if (isTotalsLine(line)) break
+       if (isTableHeader(line) || /^page\s+\d+/i.test(line) || /continued/i.test(line)) continue
+-      const parsed = parseItemRow(line, detectedRate)
++      const parsed = parseItemRow(line, detectedRate, numbered, /\bfree\b/i.test(lines[headerIndex]))
+       if (parsed) {
+         if (
+           lastItem &&
+@@ -585,6 +611,18 @@ export function parseInvoiceText(rawText: string, options: ParseOptions = {}): P
+   const totals = findTotals(lines)
+   const items = extractItems(lines, totals.detectedRate, notes)
+ 
++  // Bills often print the VAT amount without the rate; recognise Nepal's 13%.
++  const taxable = (totals.subtotal ?? 0) - (totals.discount ?? 0)
++  if (
++    totals.detectedRate === null &&
++    totals.taxTotal &&
++    taxable > 0 &&
++    Math.abs(taxable * 0.13 - totals.taxTotal) <= 1
++  ) {
++    totals.detectedRate = 13
++    for (const item of items) item.tax_rate = 13
++  }
++
+   const draft: ParsedInvoiceDraft = {
+     invoice_number: findInvoiceNumber(lines),
+     invoice_date: findInvoiceDate(lines, dateOrder),
+diff --git a/lib/parsing/vision-draft.ts b/lib/parsing/vision-draft.ts
+new file mode 100644
+index 0000000..a8fd45a
+--- /dev/null
++++ b/lib/parsing/vision-draft.ts
+@@ -0,0 +1,76 @@
++import { minorOrNull, toMinor } from '../money'
++import type { ParsedInvoiceDraft } from '../types'
++import type { GeminiExtraction } from '../vision'
++
++export function fieldValue(field: unknown): unknown {
++  if (!field || typeof field !== 'object') return null
++  return (field as { value?: unknown }).value ?? null
++}
++
++const text = (field: unknown) => fieldValue(field) as string | null
++const num = (field: unknown) => fieldValue(field) as number | null
++
++/** Turns "083/3/30" or "29-03-083" into YYYY-MM-DD. The calendar (BS or AD) is left as written. */
++export function normalizeBillDate(value: string | null): string | null {
++  if (!value) return null
++  const latin = value.replace(/[०-९]/g, (d) => String(d.charCodeAt(0) - 0x0966)).trim()
++  const parts = latin.split(/[-/.\s]+/)
++  if (parts.length !== 3 || !parts.every((part) => /^\d+$/.test(part))) return null
++  const yearFirst = parts[0].length >= 3
++  const [y, month, d] = yearFirst ? parts : [...parts].reverse()
++  const day = d
++  if (y.length < 3) return null
++  const year = y.length === 3 ? `2${y}` : y
++  if (Number(month) < 1 || Number(month) > 12 || Number(day) < 1 || Number(day) > 32) return null
++  return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`
++}
++
++export function reconcileVisionDraft(draft: ParsedInvoiceDraft, vision: GeminiExtraction): ParsedInvoiceDraft {
++  const notes = [...draft.notes]
++  const items = vision.items.flatMap((item) => {
++    const name = text(item.description)
++    const amount = num(item.amount)
++    const rate = num(item.unitPrice)
++    if (!name && amount === null && rate === null) return []
++
++    const quantity = num(item.quantity) ?? 1
++    const discount = num(item.discount) ?? 0
++    // Many pads leave Rate blank, so derive it from the line amount.
++    const unitPrice = rate ?? (amount !== null && quantity > 0 ? (amount + discount) / quantity : 0)
++    if (rate === null) notes.push(`Rate for "${name ?? 'an item'}" was not written; check the calculated value.`)
++    if (num(item.quantity) === null) notes.push(`Quantity for "${name ?? 'an item'}" was unreadable; 1 was assumed.`)
++
++    const unitPriceMinor = toMinor(unitPrice)
++    const discountMinor = toMinor(discount)
++    return [{
++      product_name: name ?? 'Uncertain item description',
++      quantity,
++      unit: text(item.unit),
++      unit_price_minor: unitPriceMinor,
++      discount_minor: discountMinor,
++      tax_rate: num(item.taxRate) ?? 0,
++      net_minor: Math.max(0, Math.round(quantity * unitPriceMinor) - discountMinor),
++    }]
++  })
++
++  notes.push(...vision.warnings)
++  if (items.length > 0) notes.push('Line items were extracted or reconciled with Gemini Vision.')
++  const date = text(vision.invoice.date)
++
++  return {
++    ...draft,
++    invoice_number: text(vision.invoice.invoiceNumber) ?? draft.invoice_number,
++    invoice_date: normalizeBillDate(date) ?? draft.invoice_date,
++    supplier_name: text(vision.supplier.name) ?? draft.supplier_name,
++    supplier_tax_number: text(vision.supplier.panNumber) ?? draft.supplier_tax_number,
++    supplier_address: text(vision.supplier.address) ?? draft.supplier_address,
++    currency: text(vision.currency) ?? draft.currency,
++    subtotal_minor: minorOrNull(num(vision.totals.subtotal)),
++    discount_total_minor: minorOrNull(num(vision.totals.discountTotal)),
++    tax_total_minor: minorOrNull(num(vision.totals.vatAmount)),
++    grand_total_minor: minorOrNull(num(vision.totals.grandTotal)),
++    detected_tax_rate: null,
++    items: items.length > 0 ? items : draft.items,
++    notes,
++  }
++}
+diff --git a/lib/pipeline/process.ts b/lib/pipeline/process.ts
+index 3426f67..07db3d3 100644
+--- a/lib/pipeline/process.ts
++++ b/lib/pipeline/process.ts
+@@ -5,6 +5,7 @@ import { classifyDocument, extractWithGemini, type GeminiExtraction } from '../v
+ import { minorOrNull, toMinor } from '../money'
+ import { parseInvoiceText } from '../parsing/invoice-parser'
+ import { isDraftComplete, reconcileDrafts } from '../parsing/reconcile'
++import { fieldValue, reconcileVisionDraft } from '../parsing/vision-draft'
+ import { statusFromIssues, validateInvoice } from '../validation'
+ import { computeItem, computeTotals } from '../money'
+ import {
+@@ -100,7 +101,18 @@ export async function runInvoiceProcessing(invoiceId: string): Promise<void> {
+       draft = reconcileVisionDraft(draft, visionResult.data)
+       visionConflicts = findVisionConflicts(ocrDraft, visionResult.data)
+     } else {
+-      draft.notes.push(`Gemini unavailable: ${visionResult.error.message}`)
++      draft.notes.unshift(`Gemini unavailable: ${visionResult.error.message}`)
++      // Low-confidence OCR of handwriting yields invented figures; leave them blank instead.
++      if (invoice.file_mime !== 'application/pdf' && (extraction.confidence ?? 0) < 50) {
++        draft = {
++          ...draft,
++          items: [],
++          subtotal_minor: null,
++          discount_total_minor: null,
++          tax_total_minor: null,
++          grand_total_minor: null,
++        }
++      }
+     }
+   }
+ 
+@@ -222,66 +234,6 @@ export async function runInvoiceProcessing(invoiceId: string): Promise<void> {
+   })
+ }
+ 
+-function fieldValue(field: unknown): unknown {
+-  if (!field || typeof field !== 'object') return null
+-  const value = (field as { value?: unknown }).value
+-  return value ?? null
+-}
+-
+-function reconcileVisionDraft(draft: ParsedInvoiceDraft, vision: GeminiExtraction): ParsedInvoiceDraft {
+-  const name = fieldValue(vision.supplier.name) as string | null
+-  const pan = fieldValue(vision.supplier.panNumber) as string | null
+-  const address = fieldValue(vision.supplier.address) as string | null
+-  const invoiceNumber = fieldValue(vision.invoice.invoiceNumber) as string | null
+-  const invoiceDate = fieldValue(vision.invoice.date) as string | null
+-  const currency = fieldValue(vision.currency) as string | null
+-
+-  const numberValue = (field: unknown): number | null => {
+-    const value = fieldValue(field)
+-    return typeof value === 'number' ? value : null
+-  }
+-
+-  const visionItems = vision.items.map((item) => {
+-    const quantity = numberValue(item.quantity)
+-    const unitPrice = numberValue(item.unitPrice)
+-    const discount = numberValue(item.discount)
+-    const taxRate = numberValue(item.taxRate)
+-    if (quantity === null || unitPrice === null) return null
+-    const unitPriceMinor = toMinor(unitPrice)
+-    const discountMinor = toMinor(discount)
+-    return {
+-      product_name: (fieldValue(item.description) as string | null) ?? 'Uncertain item description',
+-      quantity,
+-      unit: (fieldValue(item.unit) as string | null) ?? null,
+-      unit_price_minor: unitPriceMinor,
+-      discount_minor: discountMinor,
+-      tax_rate: taxRate ?? 0,
+-      net_minor: Math.max(0, quantity * unitPriceMinor - discountMinor),
+-    }
+-  }).filter((item): item is NonNullable<typeof item> => item !== null)
+-
+-  const notes = [...draft.notes]
+-  if (vision.warnings.length > 0) notes.push(...vision.warnings)
+-  if (visionItems.length > 0) notes.push('Line items were extracted or reconciled with Gemini Vision.')
+-
+-  return {
+-    ...draft,
+-    invoice_number: invoiceNumber ?? draft.invoice_number,
+-    invoice_date: invoiceDate ?? draft.invoice_date,
+-    supplier_name: name ?? draft.supplier_name,
+-    supplier_tax_number: pan ?? draft.supplier_tax_number,
+-    supplier_address: address ?? draft.supplier_address,
+-    currency: currency ?? draft.currency,
+-    subtotal_minor: minorOrNull(numberValue(vision.totals.subtotal)),
+-    discount_total_minor: minorOrNull(numberValue(vision.totals.discountTotal)),
+-    tax_total_minor: minorOrNull(numberValue(vision.totals.vatAmount)),
+-    grand_total_minor: minorOrNull(numberValue(vision.totals.grandTotal)),
+-    detected_tax_rate: null,
+-    items: visionItems.length > 0 ? visionItems : draft.items,
+-    notes,
+-  }
+-}
+-
+ function findVisionConflicts(draft: ParsedInvoiceDraft, vision: GeminiExtraction): Array<{ field: string; vision: unknown; ocr: unknown }> {
+   const checks: Array<[string, unknown, unknown]> = [
+     ['supplier.name', fieldValue(vision.supplier.name), draft.supplier_name],
+diff --git a/lib/vision.ts b/lib/vision.ts
+index c5e785f..f211ff4 100644
+--- a/lib/vision.ts
++++ b/lib/vision.ts
+@@ -7,23 +7,40 @@ import { z } from 'zod'
+ 
+ const sourceSchema = z.enum(['VISION', 'OCR', 'CALCULATED'])
+ 
++/** Models often return a bare value or omit confidence; one such field must not reject the whole bill. */
++function fieldSchema<T extends z.ZodType>(value: T, clean: (raw: unknown) => unknown) {
++  return z.preprocess(
++    (raw) => {
++      const field = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : { value: raw }
++      return { ...field, value: clean(field.value) }
++    },
++    z.object({
++      value,
++      confidence: z.number().min(0).max(1).catch(0.5),
++      source: sourceSchema.catch('VISION'),
++    }),
++  )
++}
++
++const latinDigits = (text: string) => text.replace(/[०-९]/g, (d) => String(d.charCodeAt(0) - 0x0966))
++
+ function textFieldSchema() {
+-  return z.object({
+-    value: z.string().nullable(),
+-    confidence: z.number().min(0).max(1),
+-    source: sourceSchema,
+-  })
++  return fieldSchema(z.string().nullable(), (raw) =>
++    raw === undefined || raw === null || raw === '' ? null : String(raw),
++  )
+ }
+ 
++/** Accepts handwritten forms such as "600/-", "Rs. 1,530" or Nepali digits. */
+ function numberFieldSchema() {
+-  return z.object({
+-    value: z.number().nullable(),
+-    confidence: z.number().min(0).max(1),
+-    source: sourceSchema,
++  return fieldSchema(z.number().nullable(), (raw) => {
++    if (typeof raw === 'number') return raw
++    if (typeof raw !== 'string') return null
++    const match = latinDigits(raw).replace(/,/g, '').match(/\d+(?:\.\d+)?/)
++    return match ? Number(match[0]) : null
+   })
+ }
+ 
+-const extractionSchema = z.object({
++export const extractionSchema = z.object({
+   documentType: z.enum(['PRINTED', 'HANDWRITTEN', 'MIXED', 'DIGITAL_PDF', 'SCANNED_PDF', 'UNKNOWN']),
+   supplier: z.object({
+     name: textFieldSchema().nullable().optional(),
+diff --git a/test/boxed-invoice.test.ts b/test/boxed-invoice.test.ts
+new file mode 100644
+index 0000000..df9c9f7
+--- /dev/null
++++ b/test/boxed-invoice.test.ts
+@@ -0,0 +1,27 @@
++import assert from 'node:assert/strict'
++import test from 'node:test'
++import { parseInvoiceText } from '../lib/parsing/invoice-parser'
++
++const text = `Demo Company Pvt Ltd Invoice No: 0001-82/83
++Tinkune Date: 2026-05-02
++VATNo: 5 4 4 5 4 5 4 6 6 Pay Mode: cash
++Buyer Information
++Name: Infotronex Technologies Pvt Ltd VAT/IPANNo: 2 2 2 3 2
++Address: Balaju
++S.N. HS Code Particulars Qty Rate Amount
++1 hamrolnvoic 0 1.00 0.00
++Sub Total: 0.00
++Taxable Amount: 0.00
++Grand Total: 0.00`
++
++test('boxed VAT digits, zero quantity rows and buyer details', () => {
++  const draft = parseInvoiceText(text)
++  assert.equal(draft.supplier_tax_number, '544545466')
++  assert.equal(draft.supplier_address, null)
++  assert.equal(draft.tax_total_minor, null)
++  assert.equal(draft.grand_total_minor, 0)
++  assert.equal(draft.items.length, 1)
++  assert.equal(draft.items[0].product_name, 'hamrolnvoic')
++  assert.equal(draft.items[0].quantity, 0)
++  assert.equal(draft.items[0].unit_price_minor, 100)
++})
+diff --git a/test/real-bills.test.ts b/test/real-bills.test.ts
+new file mode 100644
+index 0000000..3d7dc91
+--- /dev/null
++++ b/test/real-bills.test.ts
+@@ -0,0 +1,67 @@
++import assert from 'node:assert/strict'
++import test from 'node:test'
++import { parseInvoiceText } from '../lib/parsing/invoice-parser'
++import { normalizeBillDate, reconcileVisionDraft } from '../lib/parsing/vision-draft'
++import { extractionSchema } from '../lib/vision'
++
++test('digital PDF with a free-quantity column and PAN/VAT lines', () => {
++  const draft = parseInvoiceText(`RajanBistCompany
++Chuha kaillali
++PAN/VAT: 121212125
++Invoice Number: P2083/84-0083
++Payment Type: CREDIT
++Invoice Date: 2026-12-13
++Buyer Name: Suman Sales
++PAN/VAT No: 455555555
++SN HS Code Product Name Qty Free Unit Rate Disc Amount
++1 D-HONEY 100gM 1.00 0 Piece 113.14 0.00 113.14
++Total Qty: 1.00 Sub Total: 113.14
++Taxable Amount: 113.14
++VAT: 14.71
++Total Amount 127.85`)
++  assert.equal(draft.supplier_name, 'RajanBistCompany')
++  assert.equal(draft.supplier_tax_number, '121212125')
++  assert.equal(draft.tax_total_minor, 1471)
++  assert.equal(draft.grand_total_minor, 12785)
++  assert.equal(draft.items.length, 1)
++  assert.equal(draft.items[0].product_name, 'D-HONEY 100gM')
++  assert.equal(draft.items[0].unit_price_minor, 11314)
++  assert.equal(draft.items[0].tax_rate, 13)
++})
++
++test('Gemini rows with a blank rate column are kept', () => {
++  const field = <T>(value: T) => ({ value, confidence: 1, source: 'VISION' as const })
++  const draft = reconcileVisionDraft(parseInvoiceText(''), {
++    documentType: 'HANDWRITTEN',
++    supplier: {},
++    invoice: { date: field('083/3/30') },
++    items: [
++      { description: field('Campa 250ml'), quantity: field(1), amount: field(600) },
++      { description: field('Rio'), quantity: field(1), amount: field(480) },
++    ],
++    totals: { grandTotal: field(1080) },
++    warnings: [],
++  })
++  assert.equal(draft.items.length, 2)
++  assert.equal(draft.items[0].unit_price_minor, 60000)
++  assert.equal(draft.grand_total_minor, 108000)
++  assert.equal(draft.invoice_date, '2083-03-30')
++})
++
++test('Bikram Sambat date forms', () => {
++  assert.equal(normalizeBillDate('29-03-083'), '2083-03-29')
++  assert.equal(normalizeBillDate('3/30'), null)
++})
++
++test('loosely formatted Gemini fields do not reject the whole bill', () => {
++  const data = extractionSchema.parse({
++    documentType: 'HANDWRITTEN',
++    supplier: { name: 'Nirus Ice Cream Suppliers', panNumber: { value: 623080216 } },
++    invoice: {},
++    items: [{ description: { value: 'Imly' }, quantity: '200', unitPrice: 4, amount: { value: '800/-' } }],
++    totals: { grandTotal: { value: 'Rs. 7,512', source: 'handwritten' } },
++  })
++  assert.equal(data.supplier.panNumber?.value, '623080216')
++  assert.equal(data.items[0].amount?.value, 800)
++  assert.equal(data.totals.grandTotal?.value, 7512)
++})
