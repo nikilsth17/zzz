@@ -1,0 +1,252 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import 'shadcn/tailwind.css';
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-foreground: var(--foreground);
+  --color-background: var(--background);
+  --color-stamp: var(--stamp);
+  --color-ink-soft: var(--ink-soft);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+  --font-sans: var(--font-instrument), ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-bricolage), var(--font-instrument), ui-sans-serif, sans-serif;
+}
+
+/*
+ * "Ledger paper & stamp ink": warm paper, near-black ink, a deep bookkeeping
+ * green, and one vermilion stamp red reserved for approvals and problems.
+ */
+:root {
+  color-scheme: light;
+  --background: #f4f2ec;
+  --foreground: #151917;
+  --card: #fbfaf6;
+  --card-foreground: #151917;
+  --popover: #fbfaf6;
+  --popover-foreground: #151917;
+  --primary: #0f4736;
+  --primary-foreground: #f2f5ef;
+  --secondary: #e8e5db;
+  --secondary-foreground: #1a211e;
+  --muted: #ece9e1;
+  --muted-foreground: #5e645e;
+  --accent: #e3ebe5;
+  --accent-foreground: #0f4736;
+  --destructive: #b23a25;
+  --destructive-foreground: #fdf6f3;
+  --border: #dcd8cc;
+  --input: #d2cec2;
+  --ring: #0f4736;
+  --chart-1: #0f4736;
+  --chart-2: #6f9e8a;
+  --chart-3: #b23a25;
+  --chart-4: #c5bfae;
+  --chart-5: #8a8778;
+  --radius: 0.625rem;
+  --sidebar: #0f4736;
+  --sidebar-foreground: #edeade;
+  --sidebar-primary: #f4f2ec;
+  --sidebar-primary-foreground: #0f4736;
+  --sidebar-accent: #1b5644;
+  --sidebar-accent-foreground: #f6f3e9;
+  --sidebar-border: #22604c;
+  --sidebar-ring: #9cc5b3;
+  --stamp: #b23a25;
+  --ink-soft: #5e645e;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #0e1211;
+  --foreground: #e8eae3;
+  --card: #151a18;
+  --card-foreground: #e8eae3;
+  --popover: #151a18;
+  --popover-foreground: #e8eae3;
+  --primary: #78bfa0;
+  --primary-foreground: #082018;
+  --secondary: #1e2523;
+  --secondary-foreground: #e4e8e2;
+  --muted: #1a211f;
+  --muted-foreground: #97a29b;
+  --accent: #1b2b24;
+  --accent-foreground: #bfe4d2;
+  --destructive: #e2684f;
+  --destructive-foreground: #1f0a05;
+  --border: #27302c;
+  --input: #323c37;
+  --ring: #78bfa0;
+  --chart-1: #78bfa0;
+  --chart-2: #3f7b65;
+  --chart-3: #e2684f;
+  --chart-4: #55605a;
+  --chart-5: #8d938d;
+  --sidebar: #0a1411;
+  --sidebar-foreground: #dbe6df;
+  --sidebar-primary: #78bfa0;
+  --sidebar-primary-foreground: #082018;
+  --sidebar-accent: #14261f;
+  --sidebar-accent-foreground: #d6efe3;
+  --sidebar-border: #1c2e27;
+  --sidebar-ring: #78bfa0;
+  --stamp: #e2684f;
+  --ink-soft: #97a29b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    color-scheme: dark;
+    --background: #0e1211;
+    --foreground: #e8eae3;
+    --card: #151a18;
+    --card-foreground: #e8eae3;
+    --popover: #151a18;
+    --popover-foreground: #e8eae3;
+    --primary: #78bfa0;
+    --primary-foreground: #082018;
+    --secondary: #1e2523;
+    --secondary-foreground: #e4e8e2;
+    --muted: #1a211f;
+    --muted-foreground: #97a29b;
+    --accent: #1b2b24;
+    --accent-foreground: #bfe4d2;
+    --destructive: #e2684f;
+    --destructive-foreground: #1f0a05;
+    --border: #27302c;
+    --input: #323c37;
+    --ring: #78bfa0;
+    --chart-1: #78bfa0;
+    --chart-2: #3f7b65;
+    --chart-3: #e2684f;
+    --chart-4: #55605a;
+    --chart-5: #8d938d;
+    --sidebar: #0a1411;
+    --sidebar-foreground: #dbe6df;
+    --sidebar-primary: #78bfa0;
+    --sidebar-primary-foreground: #082018;
+    --sidebar-accent: #14261f;
+    --sidebar-accent-foreground: #d6efe3;
+    --sidebar-border: #1c2e27;
+    --sidebar-ring: #78bfa0;
+    --stamp: #e2684f;
+    --ink-soft: #97a29b;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply bg-background;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-feature-settings: 'ss01' 1;
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection {
+    background: var(--primary);
+    color: var(--primary-foreground);
+  }
+}
+
+/* Display headings: tight, deliberate, a little industrial. */
+.display {
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+  font-weight: 600;
+}
+
+/* A rubber-stamp treatment used only for approved bills. */
+.stamp-ink {
+  font-family: var(--font-display);
+  border: 2px solid currentColor;
+  border-radius: 0.25rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  font-weight: 700;
+  color: var(--stamp);
+  transform: rotate(-3deg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 35%, transparent);
+  mix-blend-mode: multiply;
+}
+
+.dark .stamp-ink {
+  mix-blend-mode: normal;
+}
+
+/* Thin ruled line used to tie header stats together like a ledger. */
+.rule-dotted {
+  background-image: linear-gradient(to right, var(--border) 55%, transparent 45%);
+  background-size: 8px 1px;
+  background-repeat: repeat-x;
+}
+
+/* Upload drop zone scan line. */
+.scan-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--primary), transparent);
+  animation: scan-sweep 2.6s ease-in-out infinite;
+  opacity: 0.85;
+}
+
+@keyframes scan-sweep {
+  0% {
+    top: 8%;
+  }
+  50% {
+    top: 88%;
+  }
+  100% {
+    top: 8%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scan-line {
+    animation: none;
+    top: 50%;
+  }
+}
