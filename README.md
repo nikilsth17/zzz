@@ -69,7 +69,7 @@ No environment variables are required for basic OCR. Gemini Vision is optional a
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | For Vision | Google Gemini API key. Never expose this variable to client code. |
-| `GEMINI_MODEL` | For Vision | Exact image-capable model available to the API key, for example `gemini-2.5-flash`. |
+| `GEMINI_MODEL` | For Vision | Exact image-capable model available to the API key, for example `gemini-3.8-flash`. |
 | `PURCHASCAN_DB_PATH` | No | Override the SQLite database path. Defaults to `.data/purchasescan.db`. |
 
 Create `.env.local` from `.env.example`:

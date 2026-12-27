@@ -1,0 +1,102 @@
+diff --git a/.env.example b/.env.example
+index c6ab4a3..96f9df8 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,2 +1,2 @@
+ GEMINI_API_KEY=
+-GEMINI_MODEL=gemini-2.5-flash
++GEMINI_MODEL=gemini-3.8-flash
+diff --git a/README.md b/README.md
+index 237ec0b..fc3c218 100644
+--- a/README.md
++++ b/README.md
+@@ -69,7 +69,7 @@ No environment variables are required for basic OCR. Gemini Vision is optional a
+ | Variable | Required | Purpose |
+ | --- | --- | --- |
+ | `GEMINI_API_KEY` | For Vision | Google Gemini API key. Never expose this variable to client code. |
+-| `GEMINI_MODEL` | For Vision | Exact image-capable model available to the API key, for example `gemini-2.5-flash`. |
++| `GEMINI_MODEL` | For Vision | Exact image-capable model available to the API key, for example `gemini-3.8-flash`. |
+ | `PURCHASCAN_DB_PATH` | No | Override the SQLite database path. Defaults to `.data/purchasescan.db`. |
+ 
+ Create `.env.local` from `.env.example`:
+diff --git a/lib/pipeline/process.ts b/lib/pipeline/process.ts
+index 07db3d3..6ba13cf 100644
+--- a/lib/pipeline/process.ts
++++ b/lib/pipeline/process.ts
+@@ -92,7 +92,9 @@ export async function runInvoiceProcessing(invoiceId: string): Promise<void> {
+     classification === 'HANDWRITTEN' ||
+     classification === 'MIXED' ||
+     classification === 'SCANNED_PDF' ||
+-    classification === 'UNKNOWN'
++    classification === 'UNKNOWN' ||
++    // A clean-looking scan of handwriting can pass as printed; ask Vision when fields are missing.
++    (invoice.file_mime !== 'application/pdf' && !isDraftComplete(draft))
+ 
+   if (shouldUseGemini) {
+     const ocrDraft = draft
+diff --git a/lib/vision.ts b/lib/vision.ts
+index f211ff4..45530d7 100644
+--- a/lib/vision.ts
++++ b/lib/vision.ts
+@@ -147,7 +147,7 @@ async function renderPdfPages(buffer: Buffer, maxPages = 3): Promise<Buffer[]> {
+   }
+ }
+ 
+-function classifyGeminiError(error: unknown): GeminiFailure {
++export function classifyGeminiError(error: unknown): GeminiFailure {
+   const message = error instanceof Error ? error.message : String(error)
+   const lower = message.toLowerCase()
+   if (lower.includes('api key') || lower.includes('not configured')) {
+@@ -156,13 +156,15 @@ function classifyGeminiError(error: unknown): GeminiFailure {
+   if (lower.includes('quota') || lower.includes('429')) {
+     return { code: 'QUOTA', message: 'Gemini free-tier quota or rate limit has been exceeded.', retryable: false }
+   }
+-  if (lower.includes('rate') || lower.includes('resource_exhausted')) {
++  if (/\brate[\s_-]?limit|resource_exhausted/.test(lower)) {
+     return { code: 'RATE_LIMIT', message: 'Gemini rate limit has been reached.', retryable: false }
+   }
+   if (lower.includes('network') || lower.includes('fetch') || lower.includes('timed out')) {
+     return { code: 'NETWORK', message: 'Gemini could not be reached.', retryable: true }
+   }
+-  return { code: 'MODEL', message: 'Gemini returned a model or provider error.', retryable: false }
++  // Keep the provider's reason (without any key) so the cause shows up on the bill.
++  const detail = message.replace(/AIza[\w-]+|key=[^&\s"]+/g, '[key]').replace(/\s+/g, ' ').slice(0, 250)
++  return { code: 'MODEL', message: `Gemini returned a model or provider error: ${detail}`, retryable: false }
+ }
+ 
+ export function classifyDocument(
+diff --git a/scripts/check-gemini.ts b/scripts/check-gemini.ts
+new file mode 100644
+index 0000000..14e3727
+--- /dev/null
++++ b/scripts/check-gemini.ts
+@@ -0,0 +1,14 @@
++// Usage: node --env-file=.env.local --import tsx scripts/check-gemini.ts <bill.jpg|png|pdf>
++import { extractWithGemini } from '../lib/vision'
++
++async function main() {
++  const file = process.argv[2]
++  if (!file) throw new Error('Pass the path of a bill image or PDF.')
++  const ext = file.split('.').pop()?.toLowerCase()
++  const mime = ext === 'pdf' ? 'application/pdf' : ext === 'png' ? 'image/png' : 'image/jpeg'
++  console.log('Model:', process.env.GEMINI_MODEL || '(GEMINI_MODEL not set)')
++  console.log('API key:', process.env.GEMINI_API_KEY ? 'set' : '(GEMINI_API_KEY not set)')
++  console.log(JSON.stringify(await extractWithGemini(file, mime, ''), null, 2))
++}
++
++main()
+diff --git a/test/gemini-errors.test.ts b/test/gemini-errors.test.ts
+new file mode 100644
+index 0000000..84d1ab8
+--- /dev/null
++++ b/test/gemini-errors.test.ts
+@@ -0,0 +1,9 @@
++import assert from 'node:assert/strict'
++import test from 'node:test'
++import { classifyGeminiError } from '../lib/vision'
++
++test('a model error is not reported as a rate limit', () => {
++  const failure = classifyGeminiError(new Error('models/x is not found or not supported for generateContent'))
++  assert.equal(failure.code, 'MODEL')
++  assert.match(failure.message, /not found/)
++})

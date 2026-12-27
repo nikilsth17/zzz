@@ -92,7 +92,9 @@ export async function runInvoiceProcessing(invoiceId: string): Promise<void> {
     classification === 'HANDWRITTEN' ||
     classification === 'MIXED' ||
     classification === 'SCANNED_PDF' ||
-    classification === 'UNKNOWN'
+    classification === 'UNKNOWN' ||
+    // A clean-looking scan of handwriting can pass as printed; ask Vision when fields are missing.
+    (invoice.file_mime !== 'application/pdf' && !isDraftComplete(draft))
 
   if (shouldUseGemini) {
     const ocrDraft = draft
